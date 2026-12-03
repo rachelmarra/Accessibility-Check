@@ -81,10 +81,9 @@ const instr=(html,label)=>`<div class="instr"><span class="boxtag">${label||'Ins
 const kc=(html,label)=>`<div class="kc"><span class="boxtag">${label||'Knowledge check'}</span>${html}</div>`;
 function ans(k){return S.answers[k]}
 
-const MIN_ANSWER_LENGTH={representation:41, illnessScript:4, sensitivity:21, justification:21};
-function minimumLabel(field,length){
- return `<p class="small flush-top" id="${field}-minimum">Minimum: ${length} characters</p>`;
-}
+function hasResponse(value){return Boolean(value?.trim());}
+// The textarea's native required state announces the cue to assistive technology.
+const responseRequired='<span class="small" aria-hidden="true"> (Response required)</span>';
 
 // Keep feedback announcements outside the content replaced on each step.
 function announce(message){$('#case-status').textContent=message}
@@ -173,9 +172,173 @@ function prepareTables(root){
   tableScrollObserver.observe(wrap);
   tableScrollObserver.observe(table);
   wrap.dataset.scrollLabel=label;
+  if(!table.hasAttribute('data-no-export')) addTableDownload(table,wrap,label);
  }
 }
-function labTable(rows){return '<div class="tablewrap"><table><tr><th>Analyte</th><th>Result</th><th>Reference interval</th></tr>'+rows.map(r=>`<tr><td>${r[0]}</td><td class="${r[3]}">${r[1]}${r[1]==='Low'?'':r[3]==='hi'?' H':r[3]==='lo'?' L':''}</td><td>${r[2]}</td></tr>`).join('')+'</table></div>'}
+function addTableDownload(table,wrap,label){
+ const button=document.createElement('button');
+ button.type='button';
+ button.className='btn sec small table-download';
+ button.textContent='Download PDF';
+ button.setAttribute('aria-label','Download PDF: '+label);
+ button.onclick=()=>{
+  try{
+   const pdf=tablePdf(table,label);
+   const url=URL.createObjectURL(pdf);
+   const link=document.createElement('a');
+   link.href=url;
+   link.download=label.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')+'.pdf';
+   document.body.append(link);
+   link.click();
+   link.remove();
+   setTimeout(()=>URL.revokeObjectURL(url),30000);
+   announce('PDF download requested for '+label+'.');
+  }catch(error){
+   announce('The PDF could not be created. You can still read the table on this page.');
+   console.error(error);
+  }
+ };
+ wrap.before(button);
+}
+
+// The reference PDFs use the built-in Helvetica fonts and work offline.
+function pdfText(value){
+ const extra='€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+ return value.replace(/[\\()]/g,'\\$&').replace(/[^\x20-\x7e]/g,char=>{
+  const code=char.charCodeAt(0);
+  const offset=extra.indexOf(char);
+  const byte=code>=160&&code<=255?code:offset>=0?128+offset:63;
+  return '\\'+byte.toString(8).padStart(3,'0');
+ });
+}
+
+function pdfLines(value,width,context){
+ const lines=[];
+ for(const paragraph of value.trim().split(/\n+/)){
+  let line='';
+  for(const word of paragraph.trim().split(/\s+/)){
+   const candidate=line?line+' '+word:word;
+   if(context.measureText(candidate).width<=width){line=candidate;continue;}
+   if(line) lines.push(line);
+   line='';
+   for(const character of word){
+    if(line&&context.measureText(line+character).width>width){
+     lines.push(line);
+     line='';
+    }
+    line+=character;
+   }
+  }
+  lines.push(line);
+ }
+ return lines;
+}
+
+function tablePdf(table,label){
+ const rows=Array.from(table.rows,row=>Array.from(row.cells,cell=>({
+  value:cell.innerText||cell.textContent,
+  span:cell.colSpan,
+  heading:cell.tagName==='TH'
+ })));
+ const columns=Math.max(...rows.map(row=>row.reduce((n,cell)=>n+cell.span,0)));
+ const pageWidth=columns>=4?792:612;
+ const pageHeight=columns>=4?612:792;
+ const margin=36,usable=pageWidth-margin*2,top=pageHeight-78,bottom=48;
+ const weights=columns===2?[.29,.71]:columns===3?[.26,.37,.37]:
+  columns===4?[.23,.16,.26,.35]:columns===5?[.16,.21,.21,.25,.17]:
+  Array(columns).fill(1/columns);
+ const context=document.createElement('canvas').getContext('2d');
+ const pages=[];
+ const navy='0.03 0.22 0.29';
+ const ink='0.13 0.13 0.13';
+ const red='0.70 0.11 0.11';
+ let commands=[],y=top;
+
+ function text(value,x,baseline,size,bold,color=ink){
+  commands.push(color+' rg BT /'+(bold?'F2':'F1')+' '+size+' Tf 1 0 0 1 '+x+' '+baseline+' Tm ('+pdfText(value)+') Tj ET');
+ }
+ function rectangle(x,base,width,height,fill){
+  commands.push(fill+' rg 0.77 0.81 0.83 RG 0.45 w '+x+' '+base+' '+width+' '+height+' re B');
+ }
+ function drawRow(row,start,count,fills){
+  let x=margin;
+  const h=count*12+10;
+  for(const cell of row){
+   rectangle(x,y-h,cell.width,h,cell.dark?navy:fills);
+   cell.lines.slice(start,start+count).forEach((line,i)=>
+    text(line,x+7,y-14-i*12,9.5,cell.bold,cell.dark?'1 1 1':ink));
+   x+=cell.width;
+  }
+  y-=h;
+ }
+ const layout=rows.map(row=>{
+  let index=0;
+  return row.map(cell=>{
+   const width=usable*weights.slice(index,index+cell.span).reduce((a,b)=>a+b,0);
+   index+=cell.span;
+   const dark=cell.heading&&(row.length===1||row.every(c=>c.heading||!c.value.trim()));
+   context.font=(cell.heading?'bold ':'')+'9.5px Arial, Helvetica, sans-serif';
+   return {width,dark,bold:cell.heading,lines:pdfLines(cell.value,width-16,context)};
+  });
+ });
+ const repeatHeader=rows[0].length>1&&rows[0].every(c=>c.heading||!c.value.trim());
+ const firstRow=repeatHeader?layout[0]:null;
+ const lineCount=row=>Math.max(...row.map(cell=>cell.lines.length));
+ function pageStart(){
+  commands=[];
+  pages.push(commands);
+  y=top;
+  text('THE FARM DOG  |  CASE NOTES',margin,pageHeight-29,9,true,red);
+  text(label,margin,pageHeight-55,17,true,navy);
+  text('Page '+pages.length,pageWidth-margin-40,26,9,false,navy);
+  if(firstRow) drawRow(firstRow,0,lineCount(firstRow),'0.95 0.97 0.98');
+ }
+ pageStart();
+ layout.slice(repeatHeader?1:0).forEach((row,i)=>{
+  const count=lineCount(row);
+  const fill=i%2?'0.95 0.97 0.98':'1 1 1';
+  if(y-(count*12+10)<bottom&&y<top-(firstRow?lineCount(firstRow)*12+10:0)) pageStart();
+  if(row.length===1&&y-(count*12+32)<bottom) pageStart();
+  let line=0;
+  while(line<count){
+   const fit=Math.floor((y-bottom-10)/12);
+   if(fit<1){pageStart();continue;}
+   const chunk=Math.min(fit,count-line);
+   drawRow(row,line,chunk,fill);
+   line+=chunk;
+   if(line<count) pageStart();
+  }
+ });
+ return buildPdf(pages,pageWidth,pageHeight);
+}
+
+function buildPdf(pages,width,height){
+ const objects=[
+  '<< /Type /Catalog /Pages 2 0 R /Lang (en) >>',
+  '<< /Type /Pages /Count '+pages.length+' /Kids ['+pages.map((_,i)=>(5+i*2)+' 0 R').join(' ')+'] >>',
+  '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+  '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'
+ ];
+ for(const page of pages){
+  const content=page.join('\n')+'\n';
+  objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+width+' '+height+
+   '] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents '+(objects.length+2)+' 0 R >>');
+  objects.push('<< /Length '+content.length+' >>\nstream\n'+content+'endstream');
+ }
+ let pdf='%PDF-1.4\n';
+ const offsets=objects.map((value,i)=>{
+  const offset=pdf.length;
+  pdf+=(i+1)+' 0 obj\n'+value+'\nendobj\n';
+  return offset;
+ });
+ const xref=pdf.length;
+ pdf+='xref\n0 '+(objects.length+1)+'\n0000000000 65535 f \n'+
+  offsets.map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+
+  'trailer\n<< /Size '+(objects.length+1)+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+ return new Blob([pdf],{type:'application/pdf'});
+}
+
+function labTable(rows,title){return '<div class="tablewrap"><table data-label="'+esc(title)+'"><tr><th>Analyte</th><th>Result</th><th>Reference interval</th></tr>'+rows.map(r=>`<tr><td>${r[0]}</td><td class="${r[3]}">${r[1]}${r[1]==='Low'?'':r[3]==='hi'?' H':r[3]==='lo'?' L':''}</td><td>${r[2]}</td></tr>`).join('')+'</table></div>'}
 
 /* Framework differentials with case-specific feedback */
 const DDX={
@@ -228,7 +391,7 @@ const SCRIPT_KEYS={
    ['Onset','CNS and GI signs within hours, apparent recovery around 12 h, AKI 24 to 72 h.']
   ],
   blanks:[
-   ['eg_lab','Name one chemistry or blood gas finding and one urinalysis finding that would point toward ethylene glycol toxicosis rather than other causes of AKI. Avoid findings seen in any AKI, such as azotemia.','<b>Chemistry or blood gas</b> (any one): a marked high anion gap metabolic acidosis, an increased osmolal gap (early), hypocalcemia, or hyperglycemia. <b>Urinalysis:</b> calcium oxalate monohydrate ("picket fence") crystalluria, which can appear within 3 to 6 h of ingestion. Isosthenuria occurs early but is not specific, and azotemia and hyperphosphatemia occur with any AKI, so none of these discriminate EG from other causes.'],
+   ['eg_lab','Name one chemistry or blood gas finding and one urinalysis finding that would best discriminate ethylene glycol toxicosis from other causes of AKI. Avoid findings seen in any AKI, such as azotemia.','<p><b>Chemistry or blood gas</b> (any one):</p><ul><li>Marked high anion gap metabolic acidosis</li><li>Increased osmolal gap (early)</li><li>Hypocalcemia</li><li>Hyperglycemia</li></ul><p><b>Urinalysis:</b></p><ul><li>Calcium oxalate monohydrate ("picket fence") crystalluria, which can appear within 3 to 6 h of ingestion</li></ul><p>Isosthenuria occurs early but is not specific, and azotemia and hyperphosphatemia occur with any AKI, so none of these discriminate EG from other causes.</p>'],
    ['eg_img','Which imaging findings would support EG toxicosis?','Ultrasound: increased renal cortical echogenicity, sometimes with a hypoechoic medulla (the "halo" sign). Radiographs late in the course: renomegaly and renal mineralization.'],
    ['eg_test','What does a negative EG test mean 5 days after a possible exposure?','Very little. EG is usually undetectable by 48 to 72 h after ingestion because it has been metabolized or excreted, so a negative result this late does not rule out EG toxicosis.']
   ]
@@ -255,7 +418,7 @@ const TESTS={
   tat:'Minutes in clinic; same day to 1 day at AHDC (typical)',
   method:'Specific gravity by refractometer, dipstick chemistry, microscopic sediment exam.',
   use:'Evaluates urine concentrating ability, dipstick chemistry (protein, glucose, blood, ketones, bilirubin), and sediment (cells, casts, crystals, bacteria).',
-  result:`<table><tr><th>Parameter</th><th>Result</th></tr>
+  result:`<table data-label="Urinalysis with sediment results"><tr><th>Parameter</th><th>Result</th></tr>
    <tr><td>Collection</td><td>Cystocentesis, before IV fluids</td></tr>
    <tr><td>Color / clarity</td><td>Pale yellow / clear</td></tr>
    <tr><td>Specific gravity</td><td class="lo">1.012</td></tr>
@@ -265,7 +428,7 @@ const TESTS={
    <tr><td>Ketones / bilirubin</td><td>Negative / negative</td></tr>
    <tr><td>Blood (dipstick)</td><td>Trace</td></tr>
    <tr><td>Sediment</td><td>3 to 5 granular casts/lpf; 2 to 5 RBC/hpf; 0 to 3 WBC/hpf; no bacteria; <b>no crystals</b>; occasional renal tubular epithelial cells</td></tr></table>`,
-  interp:'<b>Leptospirosis findings:</b> glucosuria with a normal blood glucose (proximal tubular injury) is a strong clue, along with proteinuria and granular casts. <b>EG findings:</b> no calcium oxalate crystals. Crystalluria is common in EG toxicosis, so their absence argues against it, but crystals do not form in every case and can be missed, so absence alone does not rule EG out. <b>Lyme nephritis:</b> proteinuria is expected with tubular injury and an active sediment; if Lyme nephritis stays on your list, quantify it later with a urine protein:creatinine ratio once the sediment is inactive. <b>Pyelonephritis:</b> no pyuria or bacteriuria, which makes it less likely; the culture will answer it definitively.',
+  interp:'<ul><li><b>Leptospirosis findings:</b> glucosuria with a normal blood glucose (proximal tubular injury) is a strong clue, along with proteinuria and granular casts.</li><li><b>EG findings:</b> no calcium oxalate crystals. Crystalluria is common in EG toxicosis, so their absence argues against it, but crystals do not form in every case and can be missed, so absence alone does not rule EG out.</li><li><b>Lyme nephritis:</b> proteinuria is expected with tubular injury and an active sediment; if Lyme nephritis stays on your list, quantify it later with a urine protein:creatinine ratio once the sediment is inactive.</li><li><b>Pyelonephritis:</b> no pyuria or bacteriuria, which makes it less likely; the culture will answer it definitively.</li></ul>',
   best:'lepto_eg'},
  urcul:{name:'Urine culture (aerobic)', code:'URCUL', group:'Send-out', lab:'Bacteriology',
   specimen:'Urine by cystocentesis in a sterile container, refrigerated; submit before antimicrobials.',
@@ -360,7 +523,7 @@ const CONF={
   sesp:'Single acute titer at least 1:800: sensitivity about 50%. A single positive titer lacks specificity unless very high (above 1:3200)',
   vax:'Vaccination produces titers, usually at 1:800 or below, generally declining by 4 months',
   timing:'Often negative or low in week 1. After experimental exposure, positive in 65.6% of dogs at day 7 and 95.8% at day 14. Confirmation requires a fourfold rise between acute and convalescent samples at the same lab',
-  result:`<table><tr><th>Serovar</th><th>Titer</th></tr><tr><td>Grippotyphosa</td><td>1:400</td></tr><tr><td>Pomona</td><td>1:200</td></tr><tr><td>Icterohaemorrhagiae</td><td>1:200</td></tr><tr><td>Canicola</td><td>1:100</td></tr><tr><td>Hardjo</td><td>&lt;1:100</td></tr></table>`,
+  result:`<table data-label="Acute Leptospira MAT results"><tr><th>Serovar</th><th>Titer</th></tr><tr><td>Grippotyphosa</td><td>1:400</td></tr><tr><td>Pomona</td><td>1:200</td></tr><tr><td>Icterohaemorrhagiae</td><td>1:200</td></tr><tr><td>Canicola</td><td>1:100</td></tr><tr><td>Hardjo</td><td>&lt;1:100</td></tr></table>`,
   interp:'Low titers to several serovars. AHDC guidance says highest titers of 1:800 or below suggest previous infection or vaccination, and Hank was vaccinated 3 weeks ago. This single result neither confirms nor rules out leptospirosis. Its value is as the acute half of a paired comparison: the serovar with the highest titer does not reliably identify the infecting serovar.'},
  snap:{name:'SNAP Lepto (in-clinic)', type:'Antibody detection by ELISA against the LipL32 outer membrane protein; binds predominantly IgG', where:'In-clinic', tat:'About 10 minutes',
   sample:'Serum',
@@ -430,12 +593,13 @@ function render(){
 function screenSubmitted(){return !!ans('screenSubmitted')||Object.keys(TESTS).some(k=>S.ordered.includes(k))}
 function refTabs(){
  const t=[];
- /* Each step's panel holds the material from earlier steps only */
+ /* Reference material is available once its corresponding activity opens. */
  const st=S.stage;
  if(st>=2) t.push(['hx','History and exam']);
  if(st>=3) t.push(['labs','Initial data']);
  if(st>=4) t.push(['fw','Framework']);
- if(st>=5){t.push(['eg','EG illness script']);t.push(['lepto','Lepto illness script']);}
+ if(st>=4) t.push(['eg','EG illness script']);
+ if(st>=5||(st===4&&ans('egRevealed'))) t.push(['lepto','Lepto illness script']);
  if(st>=6&&screenSubmitted()) t.push(['res','Screening results']);
  return t;
 }
@@ -533,7 +697,7 @@ const PATIENT_HTML=`<div class="grid2">
  <div class="card"><img class="patient-photo" src="Hank_img1.jpg" alt="Hank, a black and white Border Collie mix, looking up with his mouth open"><h3 class="flush-top">Signalment</h3>
   <ul class="patient-list"><li>3-year-old male neutered Border Collie mix, 22.4 kg</li><li>Working dog on a dairy farm in central New York</li></ul>
   <h3 class="after-photo">Vaccination and preventives</h3>
-  <ul class="patient-list"><li>At his wellness visit 3 weeks ago, he received rabies and DAPP vaccines, and his veterinarian recommended the leptospirosis vaccine. He received the first dose of a 4-serovar leptospirosis vaccine at that visit.</li><li>Leptospirosis booster scheduled for next week</li><li>Prior vaccination history unknown</li><li>Monthly isoxazoline flea and tick preventive (Bravecto)</li><li>No other medications</li></ul></div>
+  <ul class="patient-list"><li>At his wellness visit 3 weeks ago, he received rabies and DAPP vaccines and the first dose of a 4-serovar leptospirosis vaccine.</li><li>Prior vaccination history unknown</li><li>Monthly isoxazoline flea and tick preventive (Bravecto)</li><li>No other medications</li></ul></div>
  <div class="card"><h3 class="flush-top">History</h3>
   <p><b>3 days ago:</b> quieter than usual, ate about half his food.<br>
   <b>Yesterday:</b> vomited twice, drinking more water than usual.<br>
@@ -545,7 +709,7 @@ const PATIENT_HTML=`<div class="grid2">
  <div class="card"><h3 class="flush-top">Physical examination</h3>
   <dl class="pe"><dt>General</dt><dd>Quiet, alert, responsive; BCS 5/9; estimated 7% dehydrated</dd><dt>Vital signs</dt><dd>Temperature 103.4 F; heart rate 124 bpm; respiratory rate 24</dd><dt>Cardiovascular</dt><dd>Strong synchronous pulses; mucous membranes pink and tacky; CRT 2 s</dd><dt>Respiratory</dt><dd>Normal effort; clear lung sounds</dd><dt>EENT</dt><dd>Mild bilateral scleral injection; mild uremic breath; no oral ulcers</dd><dt>Skin</dt><dd>No icterus; no petechiae or ecchymoses</dd><dt>Abdomen</dt><dd>Painful on palpation in the region of the kidneys; no cranial abdominal pain; small bladder palpated</dd><dt>Lymph nodes</dt><dd>No peripheral lymphadenopathy</dd><dt>Neurologic</dt><dd>Normal</dd></dl></div>
 `;
-const LABS_HTML=()=>`<div class="grid2"><div><b>CBC</b>${labTable(CBC)}</div><div><b>Chemistry</b>${labTable(CHEM)}</div></div>
+const LABS_HTML=()=>`<div class="grid2"><div><b>CBC</b>${labTable(CBC,"Complete blood count (CBC)")}</div><div><b>Chemistry</b>${labTable(CHEM,"Chemistry panel")}</div></div>
  <p><b>Urine specific gravity</b> (refractometer, free catch before fluids): <b class="lab-low">1.012</b></p>`;
 function caseRef(open,noLabs){
  return `<details class="panel" ${open?'open':''}><summary>${noLabs?"Review Hank's history and exam":"Review Hank's history, exam, and initial lab results"}</summary>${PATIENT_HTML}${noLabs?'':'<h3>Initial database (in-clinic)</h3>'+LABS_HTML()}</details>`;
@@ -561,15 +725,14 @@ function stPatient(){
  ${instr('<p class="flush-margin">Read Hank\'s signalment, history, and physical examination, then write a problem representation in the knowledge check below. After you submit, compare yours with the expert version.</p>')}
  ${PATIENT_HTML}
  <div class="kc"><span class="boxtag">Knowledge check</span>
- <h3 class="flush-top"><label for="prep">Your problem representation</label></h3>
+ <h3 class="flush-top"><label for="prep">Your problem representation${prDone?'':responseRequired}</label></h3>
  <p id="prep-hint">Based on the history and physical examination, write a concise problem representation: 2 to 3 sentences that capture who the patient is, the key clinical features with qualifiers (onset, course, severity), and the exposures that matter. Use precise medical terms.</p>
- <textarea id="prep" aria-describedby="prep-hint prep-minimum" ${prDone?'disabled':''}>${esc(ans('probrep')||'')}</textarea>
- ${minimumLabel('prep',MIN_ANSWER_LENGTH.representation)}
- <button class="btn" id="prepsub" ${(ans('probrep')||'').trim().length>=MIN_ANSWER_LENGTH.representation&&!prDone?'':'disabled'}>Submit and compare with the expert problem representation</button>
- ${prDone?`<div class="fb info" id="prep-feedback" role="group" aria-label="Expert problem representation"><b class="lab">Expert problem representation</b>Hank is a 3-year-old male neutered Border Collie mix working farm dog with an acute, progressive 3-day history of lethargy, anorexia, and vomiting, with polydipsia and possible decreased urine output. Examination shows fever, dehydration, and pain on palpation in the region of the kidneys. Relevant exposures include possible antifreeze access 5 days ago, floodwater contaminated by livestock runoff and rodents, and incomplete leptospirosis vaccination.<p class="supporting-paragraph"><b>Compare:</b> did you include the signalment, the time course (acute, progressive), the key exam findings, and the exposures? Notice that the expert version does not name a diagnosis; it summarizes the data in a way that brings the right differentials to mind.</p></div>`:''}
+ <textarea id="prep" aria-describedby="prep-hint" ${prDone?'disabled':'required'}>${esc(ans('probrep')||'')}</textarea>
+ <button class="btn" id="prepsub" ${hasResponse(ans('probrep'))&&!prDone?'':'disabled'}>Submit and compare with the expert problem representation</button>
+ ${prDone?`<div class="fb info" id="prep-feedback" role="group" aria-label="Expert problem representation"><b class="lab">Expert problem representation</b>Hank is a 3-year-old male neutered Border Collie mix with a 3-day history of progressive lethargy, anorexia, vomiting, and polyuria/polydipsia progressing to possible oliguria, following possible exposures to nephrotoxic (ethylene glycol) and infectious (leptospirosis) agents. He is currently febrile and dehydrated with renal pain.<p class="supporting-paragraph"><b>Compare:</b> did you include the signalment, the time course (acute, progressive), the key exam findings, and the exposures? Notice that the expert version does not name a diagnosis; it summarizes the data in a way that brings the right differentials to mind.</p></div>`:''}
  </div>
  ${navRow(true,prDone,'See the initial database','Submit your problem representation to continue.')}`;
- $('#prep').oninput=e=>{setAns('probrep',e.target.value); const b=$('#prepsub'); if(b) b.disabled=!(e.target.value.trim().length>=MIN_ANSWER_LENGTH.representation&&!ans('prepRevealed'));};
+ $('#prep').oninput=e=>{setAns('probrep',e.target.value); const b=$('#prepsub'); if(b) b.disabled=!(hasResponse(e.target.value)&&!ans('prepRevealed'));};
  $('#prepsub').onclick=()=>{setAns('prepRevealed',true);renderAndFocus('#prep-feedback')};
 }
 function stLabs(){
@@ -616,23 +779,30 @@ function mcq(sel,fbsel,key,opts){
 function stFramework(){
  const cats=ans('cats')||{};
  const allCat=Object.keys(CATS).every(c=>cats[c]);
- const catsRight=Object.keys(CATS).every(c=>cats[c]&&cats[c]===(CATS[c].keep?'keep':'dep'));
+ const actions=[['keep','Keep high on the list','Keep high'],['dep','Deprioritize','Deprioritize']];
+ const rows=Object.entries(CATS).map(([category,rule])=>{
+  const label=rule.label||category;
+  const choice=cats[category];
+  const agrees=choice===(rule.keep?'keep':'dep');
+  return `<tr><th scope="row">${label}</th>
+   ${actions.map(([value,name,caption])=>`<td><button class="chip ${choice===value?'sel':''}" aria-label="${name}: ${label}" aria-pressed="${choice===value}" data-cat="${category}" data-v="${value}">${caption}</button></td>`).join('')}</tr>
+   ${choice?`<tr><td colspan="3"><div class="fb ${agrees?'good':'warn'}"><b class="lab">${agrees?'Agreed':'Reconsider'} — ${label}</b>${rule.fb}</div></td></tr>`:''}`;
+ }).join('');
  $('#main').innerHTML=`
  <h2>3. Apply the AKI framework</h2>
- ${instr(`<p class="flush-margin">You have established that Hank has an intrinsic acute kidney injury. Use the framework below to organize the possible causes: first decide which broad categories stay on your list (Part A), then choose your top 3 differentials (Part B). ${refHint("Hank's history, exam, and initial data")}</p>`)}
- ${frameworkFigure(' Adapted from Ross L. Vet Clin Small Anim 2022;52:659-672.')}
+ ${instr(`<p class="flush-margin">You have established that Hank has an intrinsic acute kidney injury. Use the framework to organize the possible causes: first decide which broad categories stay on your list (Part A), then choose your top 3 differentials (Part B). ${refHint("Hank's history, exam, and initial data")}</p>`)}
+ <div class="framework-layout">
+ <div class="framework-figure">${frameworkFigure(' Adapted from Ross L. Vet Clin Small Anim 2022;52:659-672.')}</div>
+ <div class="framework-questions">
  <h3>Part A. Which categories stay on your list?</h3>
- ${kc(`<p class="flush-top">For each broad category, decide whether it should stay high on your list for Hank or be deprioritized, based on the history, exam, and initial data.</p><div id="catq"></div>`)}
+ ${kc(`<p class="flush-top">For each broad category, decide whether it should stay high on your list for Hank or be deprioritized, based on the history, exam, and initial data.</p>
+ <div class="tablewrap"><table class="category-choices" data-label="Differential category decisions" data-no-export>
+ <thead><tr><th scope="col">Differential category</th>${actions.map(action=>`<th scope="col">${action[1]}</th>`).join('')}</tr></thead>
+ <tbody>${rows}</tbody></table></div>`)}
  <h3 ${allCat?'':'class="hidden"'}>Part B. Your top 3 differentials</h3>
  <div class="kc ${allCat?'':'hidden'}"><span class="boxtag">Knowledge check</span><div id="ddx"></div></div>
+ </div></div>
  ${navRow(true,S.ddxDone,'Open the illness scripts', S.ddxDone?'':'Complete Parts A and B to continue.')}`;
- $('#catq').innerHTML=Object.keys(CATS).map(c=>{
-  const v=cats[c];
-  const ok=v&&(v===(CATS[c].keep?'keep':'dep'));
-  return `<div class="card"><b id="category-${c}">${CATS[c].label||c}</b>
-   <div class="chips" role="group" aria-labelledby="category-${c}"><button class="chip ${v==='keep'?'sel':''}" aria-pressed="${v==='keep'}" data-cat="${c}" data-v="keep">Keep high on the list</button><button class="chip ${v==='dep'?'sel':''}" aria-pressed="${v==='dep'}" data-cat="${c}" data-v="dep">Deprioritize</button></div>
-   ${v?`<div class="fb ${ok?'good':'warn'}"><b class="lab">${ok?'Agreed':'Reconsider'}</b>${CATS[c].fb}</div>`:''}</div>`;
- }).join('');
  document.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{const c=Object.assign({},ans('cats')||{});c[b.dataset.cat]=b.dataset.v;setAns('cats',c);
   const log=ans('catlog')||[];log.push((CATS[b.dataset.cat].label||b.dataset.cat)+': '+b.dataset.v);setAns('catlog',log);
   renderAndFocus(`[data-cat="${b.dataset.cat}"][data-v="${b.dataset.v}"]`);
@@ -646,7 +816,7 @@ function renderDdx(){
  const tried=ans('ddxwrong')||[];
  let h='<p>Select the <b>three</b> differentials you would prioritize for Hank, then check your answer.</p>';
  Object.keys(DDX).forEach(cat=>{
-  h+=`<div class="catgroup"><h4>${cat}</h4><div class="chips">`+DDX[cat].map(d=>{
+  h+=`<div class="catgroup"><h4>${cat}</h4><div class="chips">`+DDX[cat].slice().sort((a,b)=>a[1].localeCompare(b[1])).map(d=>{
    const id=d[0]; let cls='chip';
    if(S.ddxDone&&tried.includes(id)) cls+=' wrong'; else if(S.ddxDone&&sel.includes(id)) cls+=' right'; else if(sel.includes(id)) cls+=' sel';
    return `<button class="${cls}" aria-pressed="${sel.includes(id)}" data-dx="${id}" ${S.ddxDone?'disabled':''}>${d[1]}</button>`;}).join('')+'</div></div>';
@@ -698,16 +868,16 @@ const LOOKUP_KEYS=['eg_lab','eg_img','eg_test','lp_lab','lp_img','lp_vax'];
 function stLookup(){
  const KEYS={eg:['eg_lab','eg_img','eg_test'],lepto:['lp_lab','lp_img','lp_vax']};
  const RKEY={eg:'egRevealed',lepto:'scriptsRevealed'};
- const filled=k=>KEYS[k].every(x=>(ans(x)||'').trim().length>=MIN_ANSWER_LENGTH.illnessScript);
+ const filled=k=>KEYS[k].every(x=>hasResponse(ans(x)));
  const egDone=!!ans('egRevealed'), lpDone=!!ans('scriptsRevealed');
  let h=`<h2>4. Use the illness scripts: what should screening tests show?</h2>
- ${instr(`<p class="flush-margin">Before ordering anything, work out what each disease should look like on screening tests. Read each illness script, answer its knowledge check using the script and the case data, and click <b>Check my answers</b>. The leptospirosis script opens after you check your ethylene glycol answers. ${refHint("Hank's data")}</p>`)}`;
+ ${instr(`<p class="flush-margin">Before ordering anything, work out what each disease should look like on screening tests. Read each illness script, answer its knowledge check using the script and the case data, and click <b>Check my answers</b>. The leptospirosis script opens after you check your ethylene glycol answers. ${refHint("Hank's data and the available illness scripts")}</p>`)}`;
  ['eg','lepto'].forEach(k=>{
   if(k==='lepto'&&!egDone) return;
   const sc=SCRIPT_KEYS[k]; const rev=!!ans(RKEY[k]);
   h+=`<div class="card"><h3 class="flush-top">${sc.title}</h3>
-   <details ${rev?'':'open'}><summary>Illness script: ${sc.title}</summary>${scriptTable(k)}</details>`+
-   `<div class="kc" id="answers_${k}"><span class="boxtag">Knowledge check</span>${rev?'<p><b>Expert answers</b></p>':''}`+sc.blanks.map(b=>`<label class="q" for="${b[0]}">${b[1]}</label><textarea id="${b[0]}" data-k="${b[0]}" aria-describedby="${b[0]}-minimum" ${rev?'disabled':''}>${esc(ans(b[0])||'')}</textarea>${minimumLabel(b[0],MIN_ANSWER_LENGTH.illnessScript)}${rev?`<div class="fb info"><b class="lab">Expert answer</b>${b[2]}</div>`:''}`).join('')+
+   <details class="script-disclosure" ${rev?'':'open'}><summary>Read illness script: ${sc.title}</summary>${scriptTable(k)}</details>`+
+   `<div class="kc" id="answers_${k}"><span class="boxtag">Knowledge check</span>${rev?'<p><b>Expert answers</b></p>':''}`+sc.blanks.map(b=>`<label class="q" for="${b[0]}">${b[1]}${rev?'':responseRequired}</label><textarea id="${b[0]}" data-k="${b[0]}" ${rev?'disabled':'required'}>${esc(ans(b[0])||'')}</textarea>${rev?`<div class="fb info"><b class="lab">Expert answer</b>${b[2]}</div>`:''}`).join('')+
    `${rev?'':`<button class="btn" id="check_${k}" ${filled(k)?'':'disabled'}>Check my answers</button>`}</div>`+
    `${k==='eg'&&rev?'<p class="flush-bottom small">Now continue to the leptospirosis illness script below.</p>':''}</div>`;
  });
@@ -757,7 +927,7 @@ function stScreen(){
   const sub=pend.reduce((t,k)=>t+FEES[k].fee,0)+(send?ACCESSION:0);
   h+=`<div class="ordercard" id="ordercard"><h3>Your order <span class="small">(not yet submitted)</span></h3>
    <p class="flush-top small"><b>Decided on ${decidedN} of ${keys.length} tests.</b> ${allDecided?'Every test has a decision.':'Still to decide: '+keys.filter(k=>!tStatus(k)).map(k=>TESTS[k].name).join('; ')+'.'}</p>
-   ${pend.length?`<div class="tablewrap"><table><tr><th>Test</th><th class="num">Fee</th></tr>${pend.map(k=>`<tr><td>${TESTS[k].name}</td><td class="num">${money(FEES[k].fee)}</td></tr>`).join('')}${send?`<tr><td>AHDC accession fee</td><td class="num">${money(ACCESSION)}</td></tr>`:''}<tr class="tot"><td>Order total</td><td class="num">${money(sub)}</td></tr><tr><td>Running cost after this order (including the initial database)</td><td class="num">${money(total()+sub)}</td></tr></table></div>`:'<p class="small">No tests added yet.</p>'}
+   ${pend.length?`<div class="tablewrap"><table data-label="Screening order estimate"><tr><th>Test</th><th class="num">Fee</th></tr>${pend.map(k=>`<tr><td>${TESTS[k].name}</td><td class="num">${money(FEES[k].fee)}</td></tr>`).join('')}${send?`<tr><td>AHDC accession fee</td><td class="num">${money(ACCESSION)}</td></tr>`:''}<tr class="tot"><td>Order total</td><td class="num">${money(sub)}</td></tr><tr><td>Running cost after this order (including the initial database)</td><td class="num">${money(total()+sub)}</td></tr></table></div>`:'<p class="small">No tests added yet.</p>'}
    ${allDecided&&!pend.length?'<div class="fb warn">You skipped every test. Add at least one screening test to gather the data you need to narrow your differentials.</div>':''}
    <button class="btn" id="submitorder" ${allDecided&&pend.length?'':'disabled'}>Submit order and see results</button>
    <p class="flush-bottom small">${allDecided?'Once you submit, your screening order is final.':'Decide on every test to enable Submit.'}</p></div>`;
@@ -776,7 +946,7 @@ function stScreen(){
  h+=`<div class="fb good" id="screen-submitted" role="group" aria-label="Screening order submitted"><b class="lab">Order submitted</b>Results for the ${ordered.length} test${ordered.length===1?'':'s'} you ordered are below, followed by a comparison with an expert's choices.</div>`;
  h+=instr(`<p class="flush-margin">Review your results and interpretations, compare your test choices with an expert's, then answer the knowledge check at the bottom of the page. ${refHint("these results alongside Hank's other data")}</p>`);
  h+=`<h3>Your results</h3>`+ordered.map(k=>`<div class="card"><h4>${TESTS[k].name} <span class="pill">${money(FEES[k].fee)}</span></h4><div class="result"><div class="result-label">Result</div>${TESTS[k].result}</div><div class="fb info"><b class="lab">Interpretation</b>${TESTS[k].interp}</div></div>`).join('');
- h+=`<h3>How your choices compare</h3><div class="tablewrap"><table><tr><th>Test</th><th>Your decision</th><th>Your reasoning</th><th>Expert</th></tr>`+keys.map(k=>{
+ h+=`<h3>How your choices compare</h3><div class="tablewrap"><table data-label="Screening decisions and expert comparison"><tr><th>Test</th><th>Your decision</th><th>Your reasoning</th><th>Expert</th></tr>`+keys.map(k=>{
    const mine=S.ordered.includes(k)?'Ordered':'Skipped'; const exp=EXPERT.includes(k)?'Order':'Skip';
    const same=(mine==='Ordered')===(exp==='Order'); const pf=PURPOSE_FB[k]; const good=pf.good.includes(S.purpose[k]);
    return `<tr><td>${TESTS[k].name}</td><td class="${same?'match':'nomatch'}">${mine}<br><span class="small">${same?'Matches expert':'Differs from expert'}</span></td><td>${purpLabel(S.purpose[k])}<br><span class="small">${good?'Sound reasoning':'Reconsider this reasoning'}</span></td><td><b>${exp}.</b> ${pf.msg}</td></tr>`;}).join('')+`</table></div>`;
@@ -828,7 +998,7 @@ function stConfirm(){
  let h=`<h2>6. Confirming leptospirosis</h2>
  ${instr(`<p class="flush-margin">Your screening results favor leptospirosis. Compare the confirmatory tests, answer the sensitivity and specificity knowledge check, study the testing timeline, and then choose and justify a confirmatory plan. After you submit, you can order tests and see their results. ${refHint("Hank's data, your screening results, and the illness scripts")}</p>`)}
  <h3>Compare the options</h3>
- <div class="tablewrap"><table>
+ <div class="tablewrap"><table data-label="Confirmatory test comparison">
  <thead><tr><td></td>${['witness','mat','pcrb','pcru'].map(k=>`<th>${CONF[k].name}</th>`).join('')}</tr></thead>
  <tr><td><b>What it detects</b></td>${['witness','mat','pcrb','pcru'].map(k=>`<td>${CONF[k].type}</td>`).join('')}</tr>
  <tr><td><b>Sample</b></td>${['witness','mat','pcrb','pcru'].map(k=>`<td>${CONF[k].sample}</td>`).join('')}</tr>
@@ -843,10 +1013,9 @@ function stConfirm(){
  <p class="small">Sources: Sykes JE, et al. ACVIM consensus statement, J Vet Intern Med 2023 (including Table 2); AHDC Leptospira MAT guidance (serovars Pomona, Hardjo, Icterohaemorrhagiae, Grippotyphosa, Canicola); Zoetis WITNESS Lepto product information; Lizer J, et al. J Vet Intern Med 2018;32:201-207.</p>
  <div class="kc"><span class="boxtag">Knowledge check</span>
  <h3 class="flush-top">Sensitivity and specificity</h3>
- <label class="q" for="ssq">In plain words, what do sensitivity and specificity mean for a leptospirosis test? Use Hank's situation as an example.</label>
- <textarea id="ssq" aria-describedby="ssq-minimum" ${ans('ssRevealed')?'disabled':''}>${esc(ans('ssq')||'')}</textarea>
- ${minimumLabel('ssq',MIN_ANSWER_LENGTH.sensitivity)}
- ${ans('ssRevealed')?`<div class="fb info" id="ss-feedback" role="group" aria-label="Sensitivity and specificity feedback"><b class="lab">Sensitivity and specificity in plain words</b><b>Sensitivity</b> is how often a test is positive in dogs that truly have leptospirosis. A highly sensitive test rarely misses an infected dog, so a negative result helps rule leptospirosis out. <b>Specificity</b> is how often a test is negative in dogs that do not have leptospirosis. A highly specific test rarely calls an uninfected dog positive, so a positive result helps rule leptospirosis in.<p class="supporting-paragraph">For Hank: WITNESS is highly specific in unvaccinated dogs, but his recent vaccine dose can make it positive without infection, so a positive result means less for him. Blood PCR is highly specific but its sensitivity varies, so a positive result confirms the diagnosis while a negative result does not exclude it.</p><p class="supporting-paragraph"><b>Memory aids: SPIN and SNOUT.</b> SPIN: a highly <b>Sp</b>ecific test, when positive, helps rule <b>In</b> disease. SNOUT: a highly <b>S</b>e<b>n</b>sitive test, when negative, helps rule <b>Out</b> disease.</p></div>`:`<button class="btn" id="sscheck" ${(ans('ssq')||'').trim().length>=MIN_ANSWER_LENGTH.sensitivity?'':'disabled'}>Check my answer</button>`}
+ <label class="q" for="ssq">In plain words, what do sensitivity and specificity mean for a leptospirosis test? Use Hank's situation as an example.${ans('ssRevealed')?'':responseRequired}</label>
+ <textarea id="ssq" ${ans('ssRevealed')?'disabled':'required'}>${esc(ans('ssq')||'')}</textarea>
+ ${ans('ssRevealed')?`<div class="fb info" id="ss-feedback" role="group" aria-label="Sensitivity and specificity feedback"><b class="lab">Sensitivity and specificity in plain words</b><b>Sensitivity</b> is how often a test is positive in dogs that truly have leptospirosis. A highly sensitive test rarely misses an infected dog, so a negative result helps rule leptospirosis out. <b>Specificity</b> is how often a test is negative in dogs that do not have leptospirosis. A highly specific test rarely calls an uninfected dog positive, so a positive result helps rule leptospirosis in.<p class="supporting-paragraph">For Hank: WITNESS is highly specific in unvaccinated dogs, but his recent vaccine dose can make it positive without infection, so a positive result means less for him. Blood PCR is highly specific but its sensitivity varies, so a positive result confirms the diagnosis while a negative result does not exclude it.</p><p class="supporting-paragraph"><b>Memory aids: SPIN and SNOUT.</b> SPIN: a highly <b>Sp</b>ecific test, when positive, helps rule <b>In</b> disease. SNOUT: a highly <b>S</b>e<b>n</b>sitive test, when negative, helps rule <b>Out</b> disease.</p></div>`:`<button class="btn" id="sscheck" ${hasResponse(ans('ssq'))?'':'disabled'}>Check my answer</button>`}
  </div>
  <h3>Testing Timeline</h3>
  <p>Choosing a test for leptospirosis depends on where the dog is in the course of infection. Start by estimating when exposure most likely happened, keeping in mind that clinical signs usually begin 2 to 14 days after exposure and that the exact day of exposure is rarely known. Then ask two questions: is the organism likely to be in the blood or the urine right now, and has there been enough time for antibodies to form? The timeline below shows how both change over the first five weeks after infection. Use it to decide which tests are most likely to be positive for Hank.</p>
@@ -860,18 +1029,17 @@ function stConfirm(){
  <h3 class="flush-top">Your decision</h3>
  <fieldset><legend class="q">What is the best initial confirmatory plan for Hank?</legend>
  <div id="cq">${CONF_CHOICES.map(c=>`<label class="opt ${ch===c[0]?'sel':''}"><input type="radio" name="conf" value="${c[0]}" ${ch===c[0]?'checked':''} ${decided?'disabled':''}>${c[1]}</label>`).join('')}</div></fieldset>
- <label class="q" for="confjust">Justify your choice. Address timing, vaccination, test type (antibody versus organism detection), cost, and turnaround.</label>
+ <label class="q" for="confjust">Justify your choice. Address timing, vaccination, test type (antibody versus organism detection), cost, and turnaround.${decided?'':responseRequired}</label>
  <p class="small" id="conf-hint">Complete the sensitivity and specificity check above before submitting.</p>
- <textarea id="confjust" aria-describedby="conf-hint confjust-minimum" ${decided?'disabled':''}>${esc(just)}</textarea>
- ${minimumLabel("confjust",MIN_ANSWER_LENGTH.justification)}
- <button class="btn" id="confsub" ${ch&&just.trim().length>=MIN_ANSWER_LENGTH.justification&&ans('ssRevealed')&&!decided?'':'disabled'}>Submit my decision</button>
+ <textarea id="confjust" aria-describedby="conf-hint" ${decided?'disabled':'required'}>${esc(just)}</textarea>
+ <button class="btn" id="confsub" ${ch&&hasResponse(just)&&ans('ssRevealed')&&!decided?'':'disabled'}>Submit my decision</button>
  <div id="conffb" role="group" aria-label="Confirmatory plan feedback"></div>
  </div>
  <div id="confOrders"></div>
  ${navRow(true,decided,'Debrief', decided?'':'Submit your decision to continue.')}`;
  $('#main').innerHTML=h;
- const upd=()=>{const b=$('#confsub'); if(b) b.disabled=!(ans('confchoice')&&(ans('confjust')||'').trim().length>=MIN_ANSWER_LENGTH.justification&&ans('ssRevealed')&&!ans('confRevealed'));};
- $('#ssq').oninput=e=>{setAns('ssq',e.target.value); const b=$('#sscheck'); if(b) b.disabled=e.target.value.trim().length<MIN_ANSWER_LENGTH.sensitivity;};
+ const upd=()=>{const b=$('#confsub'); if(b) b.disabled=!(ans('confchoice')&&hasResponse(ans('confjust'))&&ans('ssRevealed')&&!ans('confRevealed'));};
+ $('#ssq').oninput=e=>{setAns('ssq',e.target.value); const b=$('#sscheck'); if(b) b.disabled=!hasResponse(e.target.value);};
  const ssb=$('#sscheck'); if(ssb) ssb.onclick=()=>{setAns('ssRevealed',true);renderAndFocus('#ss-feedback')};
  document.querySelectorAll('#cq input').forEach(i=>i.onchange=()=>{setAns('confchoice',i.value);document.querySelectorAll('#cq .opt').forEach(l=>l.classList.toggle('sel',l.querySelector('input').checked));upd()});
  $('#confjust').oninput=e=>{setAns('confjust',e.target.value);upd()};
@@ -893,7 +1061,7 @@ function stConfirm(){
   if(S.ordered.includes('mat')){
    const on=S.ordered.includes('mat2');
    o+=`<div class="card"><b>Convalescent Leptospira MAT (AHDC), 2 weeks later</b> <span class="pill">${money(FEES.mat2.fee)}</span> ${feeTag('mat2')}<br>
-   ${on?`<div class="result" id="result-mat2"><h4>Convalescent MAT result (day 17 of illness)</h4><table><tr><th>Serovar</th><th>Acute</th><th>Convalescent</th></tr><tr><td>Grippotyphosa</td><td>1:400</td><td><b>1:12,800</b></td></tr><tr><td>Pomona</td><td>1:200</td><td>1:1,600</td></tr><tr><td>Icterohaemorrhagiae</td><td>1:200</td><td>1:800</td></tr><tr><td>Canicola</td><td>1:100</td><td>1:400</td></tr><tr><td>Hardjo</td><td>&lt;1:100</td><td>&lt;1:100</td></tr></table></div>
+   ${on?`<div class="result" id="result-mat2"><h4>Convalescent MAT result (day 17 of illness)</h4><table data-label="Paired Leptospira MAT results"><tr><th>Serovar</th><th>Acute</th><th>Convalescent</th></tr><tr><td>Grippotyphosa</td><td>1:400</td><td><b>1:12,800</b></td></tr><tr><td>Pomona</td><td>1:200</td><td>1:1,600</td></tr><tr><td>Icterohaemorrhagiae</td><td>1:200</td><td>1:800</td></tr><tr><td>Canicola</td><td>1:100</td><td>1:400</td></tr><tr><td>Hardjo</td><td>&lt;1:100</td><td>&lt;1:100</td></tr></table></div>
    <div class="fb info"><b class="lab">Interpretation</b>A rise of fourfold or greater, run at the same lab, meets the ACVIM confirmatory criterion. In a dog vaccinated shortly before illness, part of a rise could reflect the vaccine response, which is one more reason PCR was the cleaner answer for Hank. Remember that the serovar with the highest titer does not reliably identify the infecting serovar. This result arrived about 2 weeks after admission; Hank's treatment could not have waited for it.</div>`:`<p class="small">Available once acute serum has been submitted. Order it to see how paired titers would look.</p><button class="btn small" data-ord="mat2">Order convalescent MAT</button>`}</div>`;
   }
   $('#confOrders').innerHTML=o;
@@ -917,14 +1085,14 @@ const DISTINGUISH=[
 ];
 const VLABEL={lepto:'Favors leptospirosis',noteg:'Argues against EG',both:'Fits both'};
 function distinguishTable(){
- return `<div class="tablewrap"><table class="cmp"><tr><th>Feature</th><th>Ethylene glycol toxicosis</th><th>Leptospirosis</th><th>Hank</th><th>Points toward</th></tr>`+
+ return `<div class="tablewrap"><table class="cmp" data-label="Key findings that distinguish the two diagnoses"><tr><th>Feature</th><th>Ethylene glycol toxicosis</th><th>Leptospirosis</th><th>Hank</th><th>Points toward</th></tr>`+
   DISTINGUISH.map(r=>`<tr><td><b>${r[0]}</b></td><td>${r[1]}</td><td class="${r[4]==='lepto'?'lp':''}">${r[2]}</td><td class="hk">${r[3]}</td><td><span class="vpill ${r[4]}">${VLABEL[r[4]]}</span></td></tr>`).join('')+`</table></div>`;
 }
 function scriptCompare(){
  const groups=[['Disease',['Disease']],['Who gets this disease?',['Signalment','Lifestyle, Exposures, Medications','Comorbidities']],['Why does it happen?',['Why does it happen? (Pathophysiology)']],['What are the clinical consequences?',['Presenting Complaint','Onset and Progression','Site','Severity','Aggravating/Alleviating Factors']],['How do we recognize it?',['Key Exam Findings','Key Lab Findings','Key Imaging Findings','Miscellaneous']],['How do we manage it?',['Management','Prognosis']]];
  const KEYROWS=['Key Exam Findings','Key Lab Findings','Key Imaging Findings'];
  const cell=(k,key)=>(SCRIPTS_HTML[k]&&SCRIPTS_HTML[k][key])||esc(FULL_SCRIPTS[k][key]||'').replace(/\n/g,'<br>');
- let h='<div class="tablewrap"><table class="scriptcmp"><thead><tr><td></td><th>Ethylene glycol toxicosis</th><th>Leptospirosis</th></tr></thead>';
+ let h='<div class="tablewrap"><table class="scriptcmp" data-label="Illness scripts side by side"><thead><tr><td></td><th>Ethylene glycol toxicosis</th><th>Leptospirosis</th></tr></thead>';
  groups.forEach(([g,keys])=>{ h+='<tbody>'; if(keys.length>1) h+=`<tr><th scope="rowgroup" colspan="3">${g}</th></tr>`;
   keys.forEach(key=>{ const lab=key==='Why does it happen? (Pathophysiology)'?'Pathophysiology':key; h+=`<tr class="${KEYROWS.includes(key)?'key':''}"><td>${lab}${KEYROWS.includes(key)?'<br><span class="key-finding small">Distinguishers for Hank</span>':''}</td><td>${cell('eg',key)}</td><td>${cell('lepto',key)}</td></tr>`;});h+='</tbody>';});
  return h+'</table></div>';
@@ -945,7 +1113,7 @@ function stDebrief(){
  <h3>Why leptospirosis? The key distinguishers</h3>
  <p>Both diseases fit Hank's exposures and time course, so history alone could not separate them. The findings that did are highlighted: <b>glucosuria with normoglycemia</b>, <b>thrombocytopenia</b>, <b>fever with neutrophilia</b>, the <b>ultrasound pattern</b>, and the <b>absence of hypocalcemia and crystals</b> expected with EG. The positive blood PCR then confirmed the diagnosis.</p>
  ${distinguishTable()}
- <details class="panel"><summary>See the full illness scripts side by side</summary>
+ <details class="panel script-disclosure"><summary>See the full illness scripts side by side</summary>
  <p class="small">Rows highlighted in green hold the findings that distinguished the two diseases in Hank's case.</p>
  ${scriptCompare()}</details>
  <h3>Cost</h3>
@@ -955,7 +1123,7 @@ function stDebrief(){
   <div class="card"><h4 class="cost-title">An efficient expert path</h4><p class="cost-amount"><b>${money(et)}</b></p><p class="small">Initial database, urinalysis, urine culture, abdominal ultrasound, and blood and urine PCR (1 accession). The positive blood PCR with compatible clinical signs confirms leptospirosis, so paired MAT is not needed.</p></div>
  </div>
  <h3>What you ordered</h3>
- <div class="tablewrap"><table><tr><th>Test</th><th>Fee</th><th>In expert path?</th></tr><tr><td>${FEES.initial.label}</td><td>${money(FEES.initial.fee)}</td><td>Yes</td></tr>${rows}${S.accessions.length?`<tr><td>AHDC accession fees (${S.accessions.length})</td><td>${money(S.accessions.length*ACCESSION)}</td><td></td></tr>`:''}</table></div>
+ <div class="tablewrap"><table data-label="Your diagnostic orders and costs"><tr><th>Test</th><th>Fee</th><th>In expert path?</th></tr><tr><td>${FEES.initial.label}</td><td>${money(FEES.initial.fee)}</td><td>Yes</td></tr>${rows}${S.accessions.length?`<tr><td>AHDC accession fees (${S.accessions.length})</td><td>${money(S.accessions.length*ACCESSION)}</td><td></td></tr>`:''}</table></div>
  ${missed.length?`<p><b>In the expert path but not ordered:</b> ${missed.map(nameOf).join('; ')}.</p>`:''}
  <h3>Take-home points</h3>
  <div class="panel">
