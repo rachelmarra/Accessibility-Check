@@ -59,6 +59,7 @@ td.lo,.lab-low{color:var(--blue);font-weight:700}
 .tablewrap{overflow-x:auto}
 
 .btn.table-download{display:block;margin:14px 0 6px}
+.lab-tables > div > .btn.table-download{display:inline-block;margin:0;margin-inline-start:.5rem;vertical-align:middle}
 .response-actions{padding-top:8px}
 .framework-layout{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,26rem),1fr));gap:18px;align-items:start;container-type:inline-size}
 .framework-layout > div{min-width:0}

@@ -805,7 +805,7 @@ const PATIENT_HTML=`<div class="grid2">
  <div class="card"><h3 class="flush-top">Physical examination</h3>
   <dl class="pe"><dt>General</dt><dd>Quiet, alert, responsive; BCS 5/9; estimated 7% dehydrated</dd><dt>Vital signs</dt><dd>Temperature 103.4 F; heart rate 124 bpm; respiratory rate 24</dd><dt>Cardiovascular</dt><dd>Strong synchronous pulses; mucous membranes pink and tacky; CRT 2 s</dd><dt>Respiratory</dt><dd>Normal effort; clear lung sounds</dd><dt>EENT</dt><dd>Mild bilateral scleral injection; mild uremic breath; no oral ulcers</dd><dt>Skin</dt><dd>No icterus; no petechiae or ecchymoses</dd><dt>Abdomen</dt><dd>Painful on palpation in the region of the kidneys; no cranial abdominal pain; small bladder palpated</dd><dt>Lymph nodes</dt><dd>No peripheral lymphadenopathy</dd><dt>Neurologic</dt><dd>Normal</dd></dl></div>
 `;
-const LABS_HTML=()=>`<div class="grid2"><div><b>CBC</b>${labTable(CBC,"Complete blood count (CBC)")}</div><div><b>Chemistry</b>${labTable(CHEM,"Chemistry panel")}</div></div>
+const LABS_HTML=()=>`<div class="grid2 lab-tables"><div><b>CBC</b>${labTable(CBC,"Complete blood count (CBC)")}</div><div><b>Chemistry</b>${labTable(CHEM,"Chemistry panel")}</div></div>
  <p><b>Urine specific gravity</b> (refractometer, free catch before fluids): <b class="lab-low">1.012</b></p>`;
 function caseRef(open,noLabs){
  return `<details class="panel" ${open?'open':''}><summary>${noLabs?"Review Hank's history and exam":"Review Hank's history, exam, and initial lab results"}</summary>${PATIENT_HTML}${noLabs?'':'<h3>Initial database (in-clinic)</h3>'+LABS_HTML()}</details>`;
