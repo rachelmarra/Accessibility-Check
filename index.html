@@ -184,14 +184,8 @@ function addTableDownload(table,wrap,label){
  button.onclick=()=>{
   try{
    const pdf=tablePdf(table,label);
-   const url=URL.createObjectURL(pdf);
-   const link=document.createElement('a');
-   link.href=url;
-   link.download=label.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')+'.pdf';
-   document.body.append(link);
-   link.click();
-   link.remove();
-   setTimeout(()=>URL.revokeObjectURL(url),30000);
+   const filename=label.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')+'.pdf';
+   downloadPdf(pdf,filename);
    announce('PDF download requested for '+label+'.');
   }catch(error){
    announce('The PDF could not be created. You can still read the table on this page.');
@@ -201,15 +195,34 @@ function addTableDownload(table,wrap,label){
  wrap.before(button);
 }
 
-// The reference PDFs use the built-in Helvetica fonts and work offline.
+function downloadPdf(pdf,filename){
+ const url=URL.createObjectURL(pdf);
+ const link=document.createElement('a');
+ link.href=url;
+ link.download=filename;
+ document.body.append(link);
+ try{link.click();}
+ finally{
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+ }
+}
+
+// The PDFs use the built-in Helvetica fonts and work offline.
+const pdfExtendedCharacters='€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+function pdfCharacterByte(character){
+ const code=character.codePointAt(0);
+ if((code>=32&&code<=126)||(code>=160&&code<=255)) return code;
+ const offset=pdfExtendedCharacters.indexOf(character);
+ if(offset>=0) return 128+offset;
+}
 function pdfText(value){
- const extra='€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
- return value.replace(/[\\()]/g,'\\$&').replace(/[^\x20-\x7e]/g,char=>{
-  const code=char.charCodeAt(0);
-  const offset=extra.indexOf(char);
-  const byte=code>=160&&code<=255?code:offset>=0?128+offset:63;
-  return '\\'+byte.toString(8).padStart(3,'0');
- });
+ return value.replace(/[\\()]/g,'\\$&').replace(/[^\x20-\x7e]/gu,character=>
+  '\\'+(pdfCharacterByte(character)??63).toString(8).padStart(3,'0'));
+}
+function pdfTextCommand(value,x,baseline,size,bold,color,hidden=false){
+ return color+' rg BT /'+(bold?'F2':'F1')+' '+size+' Tf '+(hidden?'3':'0')+
+  ' Tr 1 0 0 1 '+x+' '+baseline+' Tm ('+pdfText(value)+') Tj ET';
 }
 
 function pdfLines(value,width,context){
@@ -243,7 +256,11 @@ function tablePdf(table,label){
  const columns=Math.max(...rows.map(row=>row.reduce((n,cell)=>n+cell.span,0)));
  const pageWidth=columns>=4?792:612;
  const pageHeight=columns>=4?612:792;
- const margin=36,usable=pageWidth-margin*2,top=pageHeight-78,bottom=48;
+ const singlePage=table.classList.contains('scriptgrid');
+ const margin=singlePage?26:36;
+ const usable=pageWidth-margin*2,top=pageHeight-78,bottom=singlePage?42:48;
+ const rowPadding=singlePage?5:10;
+ let fontSize=9.5,lineHeight=12;
  const weights=columns===2?[.29,.71]:columns===3?[.26,.37,.37]:
   columns===4?[.23,.16,.26,.35]:columns===5?[.16,.21,.21,.25,.17]:
   Array(columns).fill(1/columns);
@@ -255,35 +272,45 @@ function tablePdf(table,label){
  let commands=[],y=top;
 
  function text(value,x,baseline,size,bold,color=ink){
-  commands.push(color+' rg BT /'+(bold?'F2':'F1')+' '+size+' Tf 1 0 0 1 '+x+' '+baseline+' Tm ('+pdfText(value)+') Tj ET');
+  commands.push(pdfTextCommand(value,x,baseline,size,bold,color));
  }
  function rectangle(x,base,width,height,fill){
   commands.push(fill+' rg 0.77 0.81 0.83 RG 0.45 w '+x+' '+base+' '+width+' '+height+' re B');
  }
  function drawRow(row,start,count,fills){
   let x=margin;
-  const h=count*12+10;
+  const h=count*lineHeight+rowPadding;
   for(const cell of row){
    rectangle(x,y-h,cell.width,h,cell.dark?navy:fills);
    cell.lines.slice(start,start+count).forEach((line,i)=>
-    text(line,x+7,y-14-i*12,9.5,cell.bold,cell.dark?'1 1 1':ink));
+    text(line,x+7,y-(lineHeight+rowPadding)*.65-i*lineHeight,fontSize,cell.bold,cell.dark?'1 1 1':ink));
    x+=cell.width;
   }
   y-=h;
  }
- const layout=rows.map(row=>{
+ const layoutRows=()=>rows.map(row=>{
   let index=0;
   return row.map(cell=>{
    const width=usable*weights.slice(index,index+cell.span).reduce((a,b)=>a+b,0);
    index+=cell.span;
    const dark=cell.heading&&(row.length===1||row.every(c=>c.heading||!c.value.trim()));
-   context.font=(cell.heading?'bold ':'')+'9.5px Arial, Helvetica, sans-serif';
+   context.font=(cell.heading?'bold ':'')+fontSize+'px Arial, Helvetica, sans-serif';
    return {width,dark,bold:cell.heading,lines:pdfLines(cell.value,width-16,context)};
   });
  });
+ const lineCount=row=>Math.max(...row.map(cell=>cell.lines.length));
+ let layout=layoutRows();
+ if(singlePage){
+  const fullHeight=()=>layout.reduce((sum,row)=>sum+lineCount(row)*lineHeight+rowPadding,0);
+  while(fullHeight()>top-bottom){
+   if(fontSize<=6) throw new Error("The illness script is too large for a single page.");
+   fontSize-=.25;
+   lineHeight=fontSize+2.5;
+   layout=layoutRows();
+  }
+ }
  const repeatHeader=rows[0].length>1&&rows[0].every(c=>c.heading||!c.value.trim());
  const firstRow=repeatHeader?layout[0]:null;
- const lineCount=row=>Math.max(...row.map(cell=>cell.lines.length));
  function pageStart(){
   commands=[];
   pages.push(commands);
@@ -297,6 +324,10 @@ function tablePdf(table,label){
  layout.slice(repeatHeader?1:0).forEach((row,i)=>{
   const count=lineCount(row);
   const fill=i%2?'0.95 0.97 0.98':'1 1 1';
+  if(singlePage){
+   drawRow(row,0,count,fill);
+   return;
+  }
   if(y-(count*12+10)<bottom&&y<top-(firstRow?lineCount(firstRow)*12+10:0)) pageStart();
   if(row.length===1&&y-(count*12+32)<bottom) pageStart();
   let line=0;
@@ -312,18 +343,81 @@ function tablePdf(table,label){
  return buildPdf(pages,pageWidth,pageHeight);
 }
 
-function buildPdf(pages,width,height){
+function responsePdf(summaryText){
+ const width=612,height=792,margin=40,bodyWidth=width-2*margin;
+ const pages=[],images=[];
+ const context=document.createElement('canvas').getContext('2d');
+ const lines=summaryText.split(/\r?\n/);
+ const title=lines.shift();
+ let commands,y;
+ function startPage(){
+  commands=[];
+  pages.push(commands);
+  commands.push(pdfTextCommand(title,margin,height-43,17,true,'0.03 0.22 0.29'));
+  commands.push(pdfTextCommand('Page '+pages.length,width-margin-38,25,9,false,'0.03 0.22 0.29'));
+  y=height-70;
+ }
+ startPage();
+ for(const paragraph of lines){
+  if(!paragraph.trim()){y-=7;continue;}
+  const heading=/^(STEP [1-7]:|COSTS$)/.test(paragraph);
+  const color=heading?'0.03 0.22 0.29':'0.13 0.13 0.13';
+  context.font=(heading?'bold ':'')+'11px Arial, Helvetica, sans-serif';
+  if(heading&&y<72) startPage();
+  for(const line of pdfLines(paragraph,bodyWidth-5,context)){
+   if(y<48) startPage();
+   if([...line].every(character=>pdfCharacterByte(character)!==undefined)){
+    commands.push(pdfTextCommand(line,margin,y,11,heading,color));
+   }else{
+    // Browser font fallback displays glyphs beyond Helvetica's PDF encoding.
+    // ActualText keeps the original characters selectable.
+    const canvas=document.createElement('canvas');
+    canvas.width=bodyWidth*2;
+    canvas.height=36;
+    const painter=canvas.getContext('2d');
+    painter.scale(2,2);
+    painter.fillStyle='#fff';
+    painter.fillRect(0,0,bodyWidth,18);
+    painter.font=context.font;
+    painter.fillStyle=heading?'#073949':'#222';
+    painter.fillText(line,0,13,bodyWidth);
+    const jpeg=atob(canvas.toDataURL('image/jpeg',.95).split(',')[1]);
+    const hex=Array.from(jpeg,byte=>byte.charCodeAt(0).toString(16).padStart(2,'0')).join('')+'>';
+    const name='I'+(images.length+1);
+    images.push({name,width:canvas.width,height:canvas.height,hex});
+    const originalText=line.split('').map(c=>c.charCodeAt(0).toString(16).padStart(4,'0')).join('');
+    commands.push('q '+bodyWidth+' 0 0 18 '+margin+' '+(y-5)+' cm /'+name+' Do Q',
+     '/Span << /ActualText <FEFF'+originalText+'> >> BDC',
+     pdfTextCommand('.',margin,y,11,heading,color,true),'EMC');
+   }
+   y-=15;
+  }
+ }
+ return buildPdf(pages,width,height,images);
+}
+
+function buildPdf(pages,width,height,illustrations=[]){
  const objects=[
   '<< /Type /Catalog /Pages 2 0 R /Lang (en) >>',
   '<< /Type /Pages /Count '+pages.length+' /Kids ['+pages.map((_,i)=>(5+i*2)+' 0 R').join(' ')+'] >>',
   '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
   '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>'
  ];
+ const imageStart=5+pages.length*2;
  for(const page of pages){
   const content=page.join('\n')+'\n';
+  const images=illustrations.map((image,i)=>(
+   content.includes('/'+image.name+' Do')?'/'+image.name+' '+(imageStart+i)+' 0 R':''
+  )).filter(Boolean).join(' ');
   objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+width+' '+height+
-   '] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents '+(objects.length+2)+' 0 R >>');
+   '] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>'+(images?' /XObject << '+images+' >>':'')+
+   ' >> /Contents '+(objects.length+2)+' 0 R >>');
   objects.push('<< /Length '+content.length+' >>\nstream\n'+content+'endstream');
+ }
+ for(const image of illustrations){
+  objects.push('<< /Type /XObject /Subtype /Image /Width '+image.width+' /Height '+image.height+
+   ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCIIHexDecode /DCTDecode] /Length '+
+   image.hex.length+' >>\nstream\n'+image.hex+'\nendstream');
  }
  let pdf='%PDF-1.4\n';
  const offsets=objects.map((value,i)=>{
@@ -586,8 +680,10 @@ function bindNav(){
  const n=$('#next'); if(n) n.onclick=()=>go(S.stage+1);
 }
 function render(){
+ const figure=$('#main .framework-figure');
+ const frameworkView=figure&&{open:figure.querySelector('details').open,scrollTop:figure.scrollTop};
  for(const el of $('#main').querySelectorAll('table, .tablewrap')) tableScrollObserver.unobserve(el);
- renderSteps();renderTally();$('#main').innerHTML='';STAGES[S.stage].f();bindNav();prepareTables($('#main'));renderRef()}
+ renderSteps();renderTally();$('#main').innerHTML='';STAGES[S.stage].f(frameworkView);bindNav();prepareTables($('#main'));renderRef()}
 
 /* ---------- Case reference side panel ---------- */
 function screenSubmitted(){return !!ans('screenSubmitted')||Object.keys(TESTS).some(k=>S.ordered.includes(k))}
@@ -603,10 +699,10 @@ function refTabs(){
  if(st>=6&&screenSubmitted()) t.push(['res','Screening results']);
  return t;
 }
-function frameworkFigure(note=''){
+function frameworkFigure(note='',open=true){
  return `<img class="fw" src="AKI_graphic.jpg" alt="Diagnostic framework for acute kidney injury in dogs. A text version follows.">
  <p class="small">More common diagnoses in teal; less common in gray.${note}</p>
- <details class="panel" open>
+ <details class="panel" ${open?'open':''}>
  <summary>Diagnostic framework text version</summary>
  <ul>
   <li><b>Nephrotoxins</b><ul>
@@ -776,7 +872,7 @@ function mcq(sel,fbsel,key,opts){
 }
 
 /* ---------- Stage 2 ---------- */
-function stFramework(){
+function stFramework(view){
  const cats=ans('cats')||{};
  const allCat=Object.keys(CATS).every(c=>cats[c]);
  const actions=[['keep','Keep high on the list','Keep high'],['dep','Deprioritize','Deprioritize']];
@@ -792,17 +888,19 @@ function stFramework(){
  <h2>3. Apply the AKI framework</h2>
  ${instr(`<p class="flush-margin">You have established that Hank has an intrinsic acute kidney injury. Use the framework to organize the possible causes: first decide which broad categories stay on your list (Part A), then choose your top 3 differentials (Part B). ${refHint("Hank's history, exam, and initial data")}</p>`)}
  <div class="framework-layout">
- <div class="framework-figure">${frameworkFigure(' Adapted from Ross L. Vet Clin Small Anim 2022;52:659-672.')}</div>
+ <div class="framework-figure" role="region" aria-label="AKI diagnostic framework" tabindex="0">${frameworkFigure(' Adapted from Ross L. Vet Clin Small Anim 2022;52:659-672.',view?.open??false)}</div>
  <div class="framework-questions">
  <h3>Part A. Which categories stay on your list?</h3>
  ${kc(`<p class="flush-top">For each broad category, decide whether it should stay high on your list for Hank or be deprioritized, based on the history, exam, and initial data.</p>
  <div class="tablewrap"><table class="category-choices" data-label="Differential category decisions" data-no-export>
  <thead><tr><th scope="col">Differential category</th>${actions.map(action=>`<th scope="col">${action[1]}</th>`).join('')}</tr></thead>
  <tbody>${rows}</tbody></table></div>`)}
- <h3 ${allCat?'':'class="hidden"'}>Part B. Your top 3 differentials</h3>
+ <h3>Part B. Your top 3 differentials</h3>
+ ${allCat?'':'<p class="small">Part B opens after you make a decision for each category in Part A.</p>'}
  <div class="kc ${allCat?'':'hidden'}"><span class="boxtag">Knowledge check</span><div id="ddx"></div></div>
  </div></div>
  ${navRow(true,S.ddxDone,'Open the illness scripts', S.ddxDone?'':'Complete Parts A and B to continue.')}`;
+ if(view) $('#main .framework-figure').scrollTop=view.scrollTop;
  document.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{const c=Object.assign({},ans('cats')||{});c[b.dataset.cat]=b.dataset.v;setAns('cats',c);
   const log=ans('catlog')||[];log.push((CATS[b.dataset.cat].label||b.dataset.cat)+': '+b.dataset.v);setAns('catlog',log);
   renderAndFocus(`[data-cat="${b.dataset.cat}"][data-v="${b.dataset.v}"]`);
@@ -851,7 +949,7 @@ function renderDdx(){
   renderAndFocus('#dxfb');
  };
  if(S.ddxDone){
-  $('#dxfb').innerHTML+=`<div class="fb info"><b class="lab">Why these three?</b>Leptospirosis and ethylene glycol toxicosis lead the list: both have a specific exposure in Hank's history and both can explain an acute, intrinsic, severe AKI. Each is also time-sensitive: leptospirosis needs prompt antimicrobials and is zoonotic, and ethylene glycol toxicosis is only treatable with an antidote early. The remaining differentials either lack an exposure, are contradicted by the data (normal calcium, good perfusion, normal albumin), or describe a response (SIRS) rather than a cause. Vitamin D rodenticide toxicosis, Lyme nephritis, and bacterial pyelonephritis are all reasonable third choices. Each fits part of the picture, but normal calcium, normal albumin, and the lack of any history of urinary tract disease, respectively, argue against them.</div>`;
+  $('#dxfb').innerHTML+=`<div class="fb info"><b class="lab">Why these three?</b><strong>Leptospirosis</strong> and <strong>ethylene glycol toxicosis</strong> lead the list: both have a specific exposure in Hank's history and both can explain an acute, intrinsic, severe AKI. Each is also time-sensitive: leptospirosis needs prompt antimicrobials and is zoonotic, and ethylene glycol toxicosis is only treatable with an antidote early. The remaining differentials either lack an exposure, are contradicted by the data (normal calcium, good perfusion, normal albumin), or describe a response (SIRS) rather than a cause. <strong>Vitamin D rodenticide toxicosis</strong>, <strong>Lyme nephritis</strong>, and <strong>bacterial pyelonephritis</strong> are all reasonable third choices. Each fits part of the picture, but normal calcium, normal albumin, and the lack of any history of urinary tract disease, respectively, argue against them.</div>`;
  }
 }
 
@@ -1135,9 +1233,11 @@ function stDebrief(){
  </div>
  <h3>Submit your work</h3>
  <p>Download or copy a record of your answers to upload to Canvas.</p>
- <button class="btn" id="dl">Download my responses</button>
- <button class="btn sec" id="cp">Copy to clipboard</button>
- <button class="btn sec" id="reset" aria-controls="reset-options" aria-expanded="false">Start over</button>
+ <div class="response-actions">
+  <button class="btn" id="dl">Download my responses</button>
+  <button class="btn sec" id="cp">Copy to clipboard</button>
+  <button class="btn sec" id="reset" aria-controls="reset-options" aria-expanded="false">Start over</button>
+ </div>
  <div class="panel" id="reset-options" role="group" aria-labelledby="reset-warning" hidden>
   <p id="reset-warning">Starting over clears the answers and orders saved in this browser.</p>
   <button class="btn sec" id="reset-cancel" aria-describedby="reset-warning">Keep my answers</button>
@@ -1147,8 +1247,7 @@ function stDebrief(){
  <div class="foot">Case developed for the Cornell CVM diagnostic reasoning unit. Key sources: Ross L. Acute kidney injury in dogs and cats. Vet Clin North Am Small Anim Pract 2022;52:659-672. Sykes JE, et al. Updated ACVIM consensus statement on leptospirosis in dogs. J Vet Intern Med 2023;37:1966-1982. Sykes JE. Today's Vet Pract March/April 2025:62-70. Davy-Moyle RB, Londono L. Ethylene glycol intoxication. Textbook of Small Animal Emergency Medicine, 2019. Bates N, et al. J Small Anim Pract 2015;56:298-306.</div>
  ${navRow(true,false)}`;
  $('#dl').onclick=()=>{
-  const txt=summary();
-  try{const b=new Blob([txt],{type:'text/plain'});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='AKI-case-responses.txt';document.body.appendChild(a);a.click();a.remove();
+  try{downloadPdf(responsePdf(summary()),'AKI-case-responses.pdf');
    $('#dlmsg').innerHTML='<div class="fb info">If no download appeared (some Canvas views block downloads), use Copy to clipboard and paste into your submission.</div>';}
   catch(e){$('#dlmsg').innerHTML='<div class="fb warn">Download is blocked here. Use Copy to clipboard instead.</div>'}
  };
